@@ -1,166 +1,160 @@
-"""Generate all ERMC/VMC figures after the simulation scripts finish.
+#!/usr/bin/env python3
+"""Generate the revised ERMC paper figures.
 
-This is a headless, script-friendly conversion of the original plotting
-notebook. Results are read from ``Results/`` and PDFs are written to
-``Figures/`` relative to this file.
+This is a standalone Python script converted from the notebook-style plotting code.
+Run it from the project root so that the ``Results`` and ``ERMC_Lib`` directories
+are available.
+
+Generated files
+---------------
+1. Figures/Energy-Xi-Sample.pdf
+   Energy (hbar omega_0) versus xi distribution (left) and sample count (right).
+2. Figures/Epoch-Speedup-Time-Sample.pdf
+   Speedup and epoch count (left column) combined with the three-line timing panel
+   (right column).
+3. Figures/Energy-Layer-Time.pdf
+   Energy (hbar omega_0) and training time versus layer count in a 3 x 2 layout.
+4. Figures/ChangeOfVariables.pdf
+   Energy (hbar omega_0) and computation time versus alpha for VMC and ERMC-VMC in a 1 x 2 layout.
 """
 
 from __future__ import annotations
 
-import os
-
-# These must be set before importing libraries that may initialize JAX/XLA.
-os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
-os.environ.setdefault("MPLBACKEND", "Agg")
-
 import argparse
+import os
 import sys
-from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
 from typing import Any, Iterable
 
-import dill
-import matplotlib
+# Keep the plotting/data-loading process on CPU, as in the original notebook.
+os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
+os.environ.setdefault("XLA_PYTHON_CLIENT_ALLOCATOR", "platform")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "-1")
 
-matplotlib.use("Agg")
+try:
+    import dill
+except ImportError as exc:
+    raise SystemExit("This script requires dill. Install it with: pip install dill") from exc
 import matplotlib.pyplot as plt
 import numpy as np
 
 try:
-    import scienceplots  # noqa: F401  # registers the styles
+    import scienceplots  # noqa: F401  # registers the ``science`` style
 
-    # ``no-latex`` avoids requiring a system LaTeX installation.
     plt.style.use(["science", "no-latex"])
-except (ImportError, OSError):
+except ImportError:
     print(
-        "Warning: scienceplots is unavailable; using Matplotlib defaults.",
+        "Warning: scienceplots is not installed; using Matplotlib's default style.",
+        file=sys.stderr,
+    )
+
+# These imports may be needed by dill while reconstructing saved objects.
+sys.path.append(str(Path.cwd()))
+sys.path.append(str(Path.cwd() / "ERMC_Lib"))
+try:
+    from ERMC_Lib.ERMC import ERMC  # noqa: F401
+    from ERMC_Lib.VMC import VMC  # noqa: F401
+except ImportError as exc:
+    print(
+        "Warning: ERMC_Lib could not be imported. Loading dill files may fail "
+        f"unless the project is run from its root directory: {exc}",
         file=sys.stderr,
     )
 
 
-PROJECT_DIR = Path(__file__).resolve().parent
-DEFAULT_RESULTS_DIR = PROJECT_DIR / "Results"
-DEFAULT_FIGURES_DIR = PROJECT_DIR / "Figures"
+RESULTS_DIR = Path("Results")
+FIGURES_DIR = Path("Figures")
 
 
-@dataclass(frozen=True)
-class ExperimentConfig:
-    display_hamiltonian: str
-    stored_hamiltonian: str
-    experiment: str
-    xi_distributions: tuple[str, ...]
-    psis: tuple[str, ...]
-    n_samples: tuple[str, ...]
-    n_parts: tuple[str, ...]
-    n_dims: tuple[str, ...]
-    ermc_blocks: tuple[str, ...] = ("Standard",)
-    ermc_block_repetitions: tuple[str, ...] = ("5",)
+ExperimentArgs = tuple[str, str, str, str, str, str, str, str, str]
 
-    def combinations(self) -> Iterable[tuple[str, ...]]:
-        return product(
-            self.xi_distributions,
-            self.psis,
-            self.ermc_blocks,
-            self.ermc_block_repetitions,
-            (self.stored_hamiltonian,),
-            self.n_samples,
-            self.n_parts,
-            self.n_dims,
-            (self.experiment,),
+
+def _experiment_product(
+    *,
+    experiment: str,
+    xi_distributions: Iterable[str],
+    psis: Iterable[str],
+    n_samples: Iterable[str],
+    n_parts: str,
+    n_dims: str,
+    repetitions: Iterable[str],
+    hamiltonian: str,
+) -> list[ExperimentArgs]:
+    return list(
+        product(
+            xi_distributions,
+            psis,
+            ["Standard"],
+            repetitions,
+            [hamiltonian],
+            n_samples,
+            [n_parts],
+            [n_dims],
+            [experiment],
+        )
+    )
+
+
+def generate_load_map() -> dict[str, list[ExperimentArgs]]:
+    """Build the result-file lookup map used by the requested figures."""
+    load_map: dict[str, list[ExperimentArgs]] = {}
+
+    load_map["HarmonicOscillator-Sample"] = _experiment_product(
+        experiment="Sample",
+        xi_distributions=["Binomial"],
+        psis=["Gaussian"],
+        n_samples=["10", "100", "1000", "10000", "100000", "1000000", "10000000"],
+        n_parts="1",
+        n_dims="1",
+        repetitions=["5"],
+        hamiltonian="HarmonicOscillator",
+    )
+
+    load_map["HarmonicOscillator-Xi"] = _experiment_product(
+        experiment="Xi",
+        xi_distributions=["Binomial", "Gaussian", "Exponential", "LogNormal", "Gamma", "Uniform"],
+        psis=["Gaussian"],
+        n_samples=["1000000"],
+        n_parts="1",
+        n_dims="1",
+        repetitions=["5"],
+        hamiltonian="HarmonicOscillator",
+    )
+
+    layer_specs = {
+        "HarmonicOscillator": ("HarmonicOscillator", "2", "3"),
+        "Anharmonic": ("DeformedGaussian", "1", "1"),
+        "Gezerlis": ("Gezerlis", "4", "3"),
+    }
+    for display_name, (file_hamiltonian, n_parts, n_dims) in layer_specs.items():
+        load_map[f"{display_name}-Layer"] = _experiment_product(
+            experiment="Layer",
+            xi_distributions=["Binomial"],
+            psis=["Gaussian"],
+            n_samples=["1000000"],
+            n_parts=n_parts,
+            n_dims=n_dims,
+            repetitions=["1", "2", "3", "5", "10"],
+            hamiltonian=file_hamiltonian,
         )
 
-
-CONFIGS: dict[tuple[str, str], ExperimentConfig] = {
-    ("HarmonicOscillator", "Ansatz"): ExperimentConfig(
-        "HarmonicOscillator",
-        "HarmonicOscillator",
-        "Ansatz",
-        ("Binomial",),
-        ("Gaussian", "SlaterType", "Jastrow"),
-        ("1000000",),
-        ("2",),
-        ("3",),
-    ),
-    ("Gezerlis", "Ansatz"): ExperimentConfig(
-        "Gezerlis",
-        "Gezerlis",
-        "Ansatz",
-        ("Binomial",),
-        ("Gaussian", "SlaterType", "Jastrow"),
-        ("1000000",),
-        ("4",),
-        ("3",),
-    ),
-    ("Anharmonic", "Ansatz"): ExperimentConfig(
-        "Anharmonic",
-        "DeformedGaussian",
-        "Ansatz",
-        ("Binomial",),
-        ("Gaussian", "SlaterType", "Jastrow"),
-        ("1000000",),
-        ("1",),
-        ("1",),
-    ),
-    ("HarmonicOscillator", "Sample"): ExperimentConfig(
-        "HarmonicOscillator",
-        "HarmonicOscillator",
-        "Sample",
-        ("Binomial",),
-        ("Gaussian",),
-        ("10", "100", "1000", "10000", "100000", "1000000", "10000000"),
-        ("1",),
-        ("1",),
-    ),
-    ("HarmonicOscillator", "Xi"): ExperimentConfig(
-        "HarmonicOscillator",
-        "HarmonicOscillator",
-        "Xi",
-        ("Binomial", "Gaussian", "Exponential", "LogNormal", "Gamma", "Uniform"),
-        ("Gaussian",),
-        ("1000000",),
-        ("1",),
-        ("1",),
-    ),
-    ("HarmonicOscillator", "Layer"): ExperimentConfig(
-        "HarmonicOscillator",
-        "HarmonicOscillator",
-        "Layer",
-        ("Binomial",),
-        ("Gaussian",),
-        ("1000000",),
-        ("2",),
-        ("3",),
-        ermc_block_repetitions=("1", "2", "3", "5", "10"),
-    ),
-    ("Gezerlis", "Layer"): ExperimentConfig(
-        "Gezerlis",
-        "Gezerlis",
-        "Layer",
-        ("Binomial",),
-        ("Gaussian",),
-        ("1000000",),
-        ("4",),
-        ("3",),
-        ermc_block_repetitions=("1", "2", "3", "5", "10"),
-    ),
-    ("Anharmonic", "Layer"): ExperimentConfig(
-        "Anharmonic",
-        "DeformedGaussian",
-        "Layer",
-        ("Binomial",),
-        ("Gaussian",),
-        ("1000000",),
-        ("1",),
-        ("1",),
-        ermc_block_repetitions=("1", "2", "3", "5", "10"),
-    ),
-}
+    return load_map
 
 
-def result_key(experiment: str, psi: str, n_sample: str, xi: str, block: str, repetition: str) -> str:
+CARTESIAN_PRODUCTS = generate_load_map()
+
+
+def _result_stem(args: ExperimentArgs) -> str:
+    xi, psi, block, repetition, hamiltonian, n_sample, n_part, n_dim, experiment = args
+    return (
+        f"{block}-{repetition}-{hamiltonian}-{psi}-{xi}-"
+        f"{n_sample}-{n_part}-{n_dim}-{experiment}"
+    )
+
+
+def _result_key(args: ExperimentArgs, experiment: str) -> str:
+    xi, psi, block, repetition, _, n_sample, _, _, _ = args
     if experiment == "Ansatz":
         return psi
     if experiment == "Sample":
@@ -169,96 +163,92 @@ def result_key(experiment: str, psi: str, n_sample: str, xi: str, block: str, re
         return xi
     if experiment == "Layer":
         return f"{block}-{repetition}"
-    raise ValueError(f"Unknown experiment: {experiment}")
-
-
-def result_filename(args: tuple[str, ...], suffix: str) -> str:
-    xi, psi, block, repetition, hamiltonian, n_sample, n_part, n_dim, experiment = args
-    return (
-        f"{block}-{repetition}-{hamiltonian}-{psi}-{xi}-{n_sample}-"
-        f"{n_part}-{n_dim}-{experiment}-{suffix}"
-    )
+    raise ValueError(f"Unsupported experiment type: {experiment}")
 
 
 def load_results(
     hamiltonian: str,
     experiment: str,
-    results_dir: Path,
+    *,
     suffix: str = "ERMC",
+    required: bool = True,
 ) -> dict[str, Any]:
-    config = CONFIGS[(hamiltonian, experiment)]
+    """Load all available results for one experiment.
+
+    Parameters
+    ----------
+    hamiltonian:
+        Display/lookup name used in ``CARTESIAN_PRODUCTS``.
+    experiment:
+        One of ``Sample``, ``Xi``, or ``Layer`` for the revised figures.
+    suffix:
+        Result-file suffix, e.g. ``ERMC`` or ``ERMCNoBatch``.
+    required:
+        Raise when no files were found. Missing individual files are reported and
+        skipped so partially completed sweeps can still be plotted.
+    """
+    map_key = f"{hamiltonian}-{experiment}"
+    if map_key not in CARTESIAN_PRODUCTS:
+        raise KeyError(f"No load map is defined for {map_key!r}.")
+
     loaded: dict[str, Any] = {}
-
-    for args in config.combinations():
-        xi, psi, block, repetition, _, n_sample, _, _, _ = args
-        path = results_dir / result_filename(args, suffix)
-        key = result_key(experiment, psi, n_sample, xi, block, repetition)
-
+    for args in CARTESIAN_PRODUCTS[map_key]:
+        key = _result_key(args, experiment)
+        path = RESULTS_DIR / f"{_result_stem(args)}-{suffix}"
         try:
             with path.open("rb") as file:
                 loaded[key] = dill.load(file)
-            print(f"Loaded: {path.name}")
         except FileNotFoundError:
-            print(f"Missing: {path.name}")
-        except Exception as exc:  # unpickling/import failures should remain visible
-            print(f"Could not load {path.name}: {exc}", file=sys.stderr)
+            print(f"Missing result, skipped: {path}", file=sys.stderr)
+        except Exception as exc:  # corrupted/incompatible pickle, missing class, etc.
+            print(f"Could not load {path}: {exc}", file=sys.stderr)
 
+    if required and not loaded:
+        raise FileNotFoundError(
+            f"No result files were loaded for {map_key} with suffix {suffix!r}."
+        )
     return loaded
 
 
-def load_pickle(path: Path) -> Any | None:
-    try:
-        with path.open("rb") as file:
-            return dill.load(file)
-    except FileNotFoundError:
-        print(f"Missing: {path.name}")
-    except Exception as exc:
-        print(f"Could not load {path.name}: {exc}", file=sys.stderr)
-    return None
+def _sorted_items(results: dict[str, Any], key_kind: str) -> list[tuple[str, Any]]:
+    if key_kind == "numeric":
+        return sorted(results.items(), key=lambda item: int(item[0]))
+    if key_kind == "layer":
+        return sorted(results.items(), key=lambda item: int(item[0].split("-")[-1]))
+    return list(results.items())
 
 
-def save_figure(fig: plt.Figure, figures_dir: Path, filename: str) -> None:
-    figures_dir.mkdir(parents=True, exist_ok=True)
-    output = figures_dir / filename
-    fig.savefig(output, dpi=300, bbox_inches="tight")
-    plt.close(fig)
-    print(f"Saved: {output.relative_to(PROJECT_DIR) if output.is_relative_to(PROJECT_DIR) else output}")
-
-
-def standard_error(values: Any) -> float:
-    array = np.asarray(values).reshape(-1)
-    if array.size == 0:
-        return float("nan")
-    return float(np.sqrt(np.var(array) / array.size))
-
-
-def preprocess_energy(results: dict[str, Any]) -> tuple[list[str], np.ndarray, np.ndarray]:
+def preprocess_energy(
+    results: dict[str, Any], *, key_kind: str = "categorical"
+) -> tuple[list[str], np.ndarray, np.ndarray]:
     labels: list[str] = []
     means: list[float] = []
-    errors: list[float] = []
+    standard_errors: list[float] = []
 
-    for label, item in results.items():
-        energy = np.asarray(item.ermc_result.energy).reshape(-1)
+    for label, result in _sorted_items(results, key_kind):
+        energy = np.asarray(result.ermc_result.energy)
+        if energy.size == 0:
+            raise ValueError(f"Energy array for {label!r} is empty.")
         labels.append(label)
-        means.append(float(np.average(energy)))
-        errors.append(standard_error(energy))
+        means.append(float(np.mean(energy)))
+        standard_errors.append(float(np.sqrt(np.var(energy) / energy.size)))
 
-    return labels, np.asarray(means), np.asarray(errors)
+    return labels, np.asarray(means), np.asarray(standard_errors)
 
 
 def preprocess_time(
-    results: dict[str, Any],
+    results: dict[str, Any], *, key_kind: str = "numeric"
 ) -> tuple[list[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     labels: list[str] = []
     batch: list[float] = []
     full: list[float] = []
     sampling: list[float] = []
 
-    for label, ermc in results.items():
+    for label, result in _sorted_items(results, key_kind):
         labels.append(label)
-        batch.append(float(np.sum(ermc.ermc_result.history_batch.history["epoch_time"])))
-        full.append(float(np.sum(ermc.ermc_result.history_full.history["epoch_time"])))
-        sampling.append(float(ermc.sample.time_))
+        batch.append(float(np.sum(result.ermc_result.history_batch.history["epoch_time"])))
+        full.append(float(np.sum(result.ermc_result.history_full.history["epoch_time"])))
+        sampling.append(float(result.sample.time_))
 
     batch_array = np.asarray(batch)
     full_array = np.asarray(full)
@@ -267,338 +257,34 @@ def preprocess_time(
     return labels, batch_array, full_array, sampling_array, total
 
 
-def plot_energy(results: dict[str, Any], hamiltonian: str, experiment: str, figures_dir: Path) -> None:
-    if not results:
-        return
+def _panel_label(ax: plt.Axes, label: str, xytext: tuple[float, float] = (-35, -10)) -> None:
+    """Place panel labels just outside the upper-left corner of an axes."""
+    ax.annotate(
+        label,
+        xy=(0.0, 1.0),
+        xycoords="axes fraction",
+        xytext=xytext,
+        textcoords="offset points",
+        fontweight="bold",
+        ha="right",
+        va="bottom",
+        clip_on=False,
+    )
 
-    labels, means, errors = preprocess_energy(results)
-    positions = np.arange(len(labels))
-
-    fig, ax = plt.subplots()
-    ax.set_title(f"ERMC Energy {experiment}-{hamiltonian}")
-    ax.set_xlabel(experiment)
-    ax.set_ylabel(r"$E_{\mathrm{ERMC}}$")
-    ax.errorbar(positions, means, errors, fmt="o", capsize=2)
-    ax.set_xticks(positions, labels)
-    save_figure(fig, figures_dir, f"Energy-{experiment}-{hamiltonian}.pdf")
 
 
-def plot_pdf(
-    results: dict[str, Any],
-    hamiltonian: str,
-    experiment: str,
-    variable: str,
-    figures_dir: Path,
+def plot_energy_xi_sample(
+    xi_results: dict[str, Any],
+    sample_results: dict[str, Any],
+    output: Path,
 ) -> None:
-    if not results:
-        return
-
-    fig, ax = plt.subplots()
-    prime_name = f"{variable}_prime"
-
-    for key, value in results.items():
-        original = np.asarray(getattr(value.sample, variable)).reshape(-1)
-        transformed = np.asarray(getattr(value.ermc_result, prime_name)).reshape(-1)
-
-        for values, label in (
-            (original, rf"${variable}$ PDF with {key} {experiment}"),
-            (transformed, rf"${variable}'$ PDF with {key} {experiment}"),
-        ):
-            density, bin_edges = np.histogram(values, bins=50, density=True)
-            centers = (bin_edges[:-1] + bin_edges[1:]) / 2
-            ax.plot(centers, density, label=label)
-
-    ax.set_title(rf"ERMC Distribution of ${variable}$ and ${variable}'$ on {hamiltonian}")
-    ax.set_xlabel(rf"${variable}$")
-    ax.set_ylabel("PDF")
-    ax.legend(loc="best", bbox_to_anchor=(1.02, 1.0))
-    save_figure(fig, figures_dir, f"PDF-{variable.upper()}-{experiment}-{hamiltonian}.pdf")
-
-
-def plot_time(results: dict[str, Any], hamiltonian: str, experiment: str, figures_dir: Path) -> None:
-    if not results:
-        return
-
-    labels, batch, full, sampling, total = preprocess_time(results)
-    series = (
-        ("BatchTime", batch),
-        ("FullTime", full),
-        ("TrainingTime", batch + full),
-        ("SamplingTime", sampling),
-        ("TotalTime", total),
+    """Combine Energy-Xi and Energy-Sample horizontally."""
+    xi_labels, xi_energy, xi_error = preprocess_energy(xi_results)
+    sample_labels, sample_energy, sample_error = preprocess_energy(
+        sample_results, key_kind="numeric"
     )
 
-    for name, values in series:
-        fig, ax = plt.subplots()
-        ax.set_title(f"ERMC {name} on {hamiltonian}")
-        ax.set_xlabel(experiment)
-        ax.set_ylabel("Time (s)")
-        if np.all(values > 0):
-            ax.set_yscale("log")
-        ax.plot(labels, values, "-o")
-        save_figure(fig, figures_dir, f"{name}-{experiment}-{hamiltonian}.pdf")
-
-
-def plot_epoch_counts(results: dict[str, Any], figures_dir: Path) -> None:
-    if not results:
-        return
-
-    labels = list(results)
-    batch = [len(item.ermc_result.history_batch.history["epoch_time"]) for item in results.values()]
-    full = [len(item.ermc_result.history_full.history["epoch_time"]) for item in results.values()]
-
-    for name, values in (("Batch", batch), ("Full", full)):
-        fig, ax = plt.subplots()
-        ax.set_xscale("log")
-        ax.plot([int(label) for label in labels], values, "-o")
-        ax.set_xlabel(r"$\iota_s$")
-        ax.set_ylabel("Epoch Count")
-        save_figure(fig, figures_dir, f"EpochCount-{name}-Sample-HarmonicOscillator.pdf")
-
-
-def plot_change_of_variables(results_dir: Path, figures_dir: Path) -> Any | None:
-    vmc_path = results_dir / "HarmonicOscillator-Gaussian-1000000-1-1-VMC"
-    ermcvmc_path = results_dir / "HarmonicOscillator-Gaussian-Binomial-1000000-1-1-ERMCVMC"
-    vmc = load_pickle(vmc_path)
-    ermcvmc = load_pickle(ermcvmc_path)
-    if vmc is None or ermcvmc is None:
-        return vmc
-
-    alpha = np.asarray([state.psi_args["alpha"] for state in vmc.psi_history])
-    vmc_energy_history = np.asarray(vmc.energy_history)
-    vmc_mean = np.average(vmc_energy_history, axis=1)
-    vmc_error = np.sqrt(np.var(vmc_energy_history, axis=1) / vmc_energy_history.shape[1])
-
-    ermc_energy_history = np.asarray(ermcvmc["energy"])
-    ermc_mean = np.average(ermc_energy_history, axis=1)
-    ermc_error = np.sqrt(np.var(ermc_energy_history, axis=1) / ermc_energy_history.shape[1])
-    gamma = np.asarray(ermcvmc["gamma"])
-    ermc_alpha = 0.5 * np.exp(gamma * 2.0)
-
-    fig, ax = plt.subplots()
-    # The factor of 100 is retained from the original notebook.
-    ax.errorbar(alpha, vmc_mean, vmc_error * 100, fmt="-D", label=r"$E_\mathrm{V}$", capsize=2)
-    ax.errorbar(
-        ermc_alpha,
-        ermc_mean,
-        ermc_error * 100,
-        fmt="-o",
-        label=r"$E_\mathrm{ER}$",
-        capsize=2,
-    )
-    ax.legend()
-    ax.set_xlabel(r"$\alpha$")
-    ax.set_ylabel("Energy")
-    save_figure(fig, figures_dir, "ChangeOfVariables.pdf")
-    return vmc
-
-
-def total_ermc_time(ermc: Any) -> float:
-    return float(
-        np.sum(ermc.ermc_result.history_batch.history["epoch_time"])
-        + np.sum(ermc.ermc_result.history_full.history["epoch_time"])
-        + ermc.sample.time_
-    )
-
-
-def plot_epoch_speedup(vmc: Any, results_dir: Path, figures_dir: Path) -> None:
-    if vmc is None:
-        return
-
-    batch_results = load_results("HarmonicOscillator", "Sample", results_dir, "ERMC")
-    no_batch_results = load_results("HarmonicOscillator", "Sample", results_dir, "ERMCNoBatch")
-    common = sorted(set(batch_results) & set(no_batch_results), key=int)
-    if not common:
-        print("Skipping Epoch-Speedup.pdf: no matching ERMC and ERMCNoBatch results.")
-        return
-
-    sample_counts = np.asarray([int(key) for key in common], dtype=float)
-    ermc_times = np.asarray([total_ermc_time(batch_results[key]) for key in common])
-    epoch_counts = np.asarray(
-        [
-            len(no_batch_results[key].ermc_result.history_full.history["epoch_time"])
-            for key in common
-        ],
-        dtype=float,
-    )
-
-    vmc_compute = np.asarray(vmc.time_compute_history, dtype=float)
-    vmc_sampling = np.asarray(vmc.time_sampling_history, dtype=float)
-    vmc_time_per_million_per_epoch = float(np.average(vmc_compute) + np.average(vmc_sampling))
-    vmc_extrapolated = (
-        vmc_time_per_million_per_epoch * (sample_counts / 1_000_000.0) * epoch_counts
-    )
-
-    fig = plt.figure(figsize=(3, 3.5))
-    top = fig.add_axes([0.00, 0.52, 1.00, 0.45])
-    bottom = fig.add_axes([0.00, 0.00, 1.00, 0.45])
-    fig.text(-0.20, 0.98, "(a)", fontweight="bold")
-    fig.text(-0.20, 0.48, "(b)", fontweight="bold")
-
-    top.set_ylabel("Speedup")
-    top.set_yscale("log")
-    top.set_xscale("log")
-    top.plot(sample_counts, vmc_extrapolated / ermc_times, "-o")
-    top.set_xticks([])
-
-    bottom.set_xscale("log")
-    bottom.plot(sample_counts, epoch_counts, "-o")
-    bottom.set_ylabel("Epoch Count")
-    bottom.set_xlabel(r"$\iota_s$")
-
-    for axis in (top, bottom):
-        axis.yaxis.set_label_coords(-0.15, 0.5)
-
-    save_figure(fig, figures_dir, "Epoch-Speedup.pdf")
-
-
-def plot_sample_time_summary(results: dict[str, Any], figures_dir: Path) -> None:
-    if not results:
-        return
-
-    labels, batch, full, sampling, total = preprocess_time(results)
-    samples = np.asarray([int(label) for label in labels])
-
-    fig = plt.figure(figsize=(3, 5.25))
-    axes = [
-        fig.add_axes([0.00, 0.67, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.34, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.01, 1.00, 0.32]),
-    ]
-    for y, letter in ((0.98, "a"), (0.65, "b"), (0.32, "c")):
-        fig.text(-0.19, y, f"({letter})", fontweight="bold")
-
-    titles = ("Sampling Time", "Training Time", "Total Time")
-    values = (sampling, batch + full, total)
-    title_y = (0.94, 0.61, 0.28)
-
-    for index, (axis, title, data, y) in enumerate(zip(axes, titles, values, title_y)):
-        fig.text(0.20, y, title, fontweight="bold")
-        axis.set_ylabel("Time (s)")
-        axis.set_yscale("log")
-        axis.set_xscale("log")
-        axis.plot(samples, data, "-o")
-        axis.yaxis.set_label_coords(-0.14, 0.5)
-        if index < 2:
-            axis.set_xticks([])
-
-    axes[-1].set_xlabel(r"$\iota_s$")
-    save_figure(fig, figures_dir, "Time-Sample.pdf")
-
-
-def layer_values(results: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    labels, means, errors = preprocess_energy(results)
-    layers = np.asarray([int(label.split("-")[1]) for label in labels])
-    return layers, means, errors
-
-
-def layer_training_values(results: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-    labels, batch, full, _, _ = preprocess_time(results)
-    layers = np.asarray([int(label.split("-")[1]) for label in labels])
-    return layers, batch + full
-
-
-def plot_layer_summaries(layer_results: dict[str, dict[str, Any]], figures_dir: Path) -> None:
-    if not all(layer_results.values()):
-        print("Skipping combined layer plots because at least one result group is empty.")
-        return
-
-    names = ("HarmonicOscillator", "Anharmonic", "Gezerlis")
-    display_names = ("Harm. Osc.", "Anharmonic", "Gezerlis")
-
-    fig = plt.figure(figsize=(3, 5.25))
-    axes = [
-        fig.add_axes([0.00, 0.67, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.34, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.01, 1.00, 0.32]),
-    ]
-    for y, letter in ((0.98, "a"), (0.65, "b"), (0.32, "c")):
-        fig.text(-0.22, y, f"({letter})", fontweight="bold")
-
-    for index, (axis, name, display) in enumerate(zip(axes, names, display_names)):
-        layers, means, errors = layer_values(layer_results[name])
-        axis.errorbar(layers, means, errors, fmt="-o", capsize=2)
-        axis.set_ylabel(r"$E_\mathrm{ER}$")
-        axis.yaxis.set_label_coords(-0.18, 0.5)
-        fig.text(0.60, (0.94, 0.59, 0.24)[index], display, fontweight="bold")
-        if index < 2:
-            axis.set_xticks([])
-    axes[-1].set_xlabel("Layer Count")
-    save_figure(fig, figures_dir, "Energy-Layer.pdf")
-
-    fig = plt.figure(figsize=(3, 5.25))
-    axes = [
-        fig.add_axes([0.00, 0.67, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.34, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.01, 1.00, 0.32]),
-    ]
-    for y, letter in ((0.98, "a"), (0.65, "b"), (0.32, "c")):
-        fig.text(-0.17, y, f"({letter})", fontweight="bold")
-
-    for index, (axis, name, display) in enumerate(zip(axes, names, display_names)):
-        layers, training = layer_training_values(layer_results[name])
-        axis.plot(layers, training, "-o")
-        axis.set_ylabel("Time (s)")
-        axis.yaxis.set_label_coords(-0.12, 0.5)
-        fig.text(0.60, (0.79, 0.44, 0.09)[index], display, fontweight="bold")
-    axes[-1].set_xlabel("Layer Count")
-    save_figure(fig, figures_dir, "Layer-Time.pdf")
-
-
-def plot_ansatz_summary(ansatz_results: dict[str, dict[str, Any]], figures_dir: Path) -> None:
-    if not all(ansatz_results.values()):
-        print("Skipping Energy-Ansatz.pdf because at least one result group is empty.")
-        return
-
-    names = ("HarmonicOscillator", "Anharmonic", "Gezerlis")
-    display_names = ("Harm. Osc.", "Anharmonic", "Gezerlis")
-    fig = plt.figure(figsize=(3, 5.25))
-    axes = [
-        fig.add_axes([0.00, 0.67, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.34, 1.00, 0.32]),
-        fig.add_axes([0.00, 0.01, 1.00, 0.32]),
-    ]
-
-    for y, letter in ((0.98, "a"), (0.65, "b"), (0.32, "c")):
-        fig.text(-0.19, y, f"({letter})", fontweight="bold")
-
-    for index, (axis, name, display) in enumerate(zip(axes, names, display_names)):
-        labels, means, errors = preprocess_energy(ansatz_results[name])
-        positions = np.arange(len(labels))
-        axis.errorbar(positions, means, errors, fmt="o", capsize=2)
-        axis.set_ylabel(r"$E_\mathrm{ER}$")
-        axis.yaxis.set_label_coords(-0.14, 0.5)
-        axis.minorticks_off()
-        fig.text(0.60, (0.94, 0.59, 0.24)[index], display, fontweight="bold")
-        if index < 2:
-            axis.set_xticks([])
-        else:
-            axis.set_xticks(positions, labels)
-
-    axes[-1].set_xlabel("Ansatz")
-    save_figure(fig, figures_dir, "Energy-Ansatz.pdf")
-
-
-def plot_sample_energy_summary(results: dict[str, Any], figures_dir: Path) -> None:
-    if not results:
-        return
-    labels, means, errors = preprocess_energy(results)
-    samples = np.asarray([int(label) for label in labels])
-
-    fig, ax = plt.subplots(figsize=(2.4, 1.5))
-    ax.set_xlim((6, 30_000_000))
-    ax.set_ylabel(r"$E_\mathrm{ER}$")
-    ax.set_xlabel(r"$\iota_s$")
-    ax.set_xscale("log")
-    ax.errorbar(samples, means, errors, fmt="-o", capsize=2)
-    save_figure(fig, figures_dir, "Energy-Sample.pdf")
-
-
-def plot_xi_energy_summary(results: dict[str, Any], figures_dir: Path) -> None:
-    if not results:
-        return
-    labels, means, errors = preprocess_energy(results)
-    abbreviations = {
+    xi_abbreviations = {
         "Binomial": "Bin.",
         "Gaussian": "Gauss.",
         "Exponential": "Exp.",
@@ -606,64 +292,404 @@ def plot_xi_energy_summary(results: dict[str, Any], figures_dir: Path) -> None:
         "Gamma": "Gam.",
         "Uniform": "Uni.",
     }
-    labels = [abbreviations.get(label, label) for label in labels]
-    positions = np.arange(len(labels))
+    xi_labels = [xi_abbreviations.get(label, label) for label in xi_labels]
+    sample_counts = np.asarray([int(label) for label in sample_labels])
 
-    fig, ax = plt.subplots(figsize=(2.4, 1.5))
-    ax.set_ylabel(r"$E_\mathrm{ER}$")
-    ax.set_xlabel(r"$\chi$")
-    ax.errorbar(positions, means, errors, fmt="o", capsize=2)
-    ax.set_xticks(positions, labels)
-    ax.minorticks_off()
-    save_figure(fig, figures_dir, "Energy-Xi.pdf")
+    fig, axes = plt.subplots(1, 2, figsize=(6.8, 2.45), constrained_layout=True)
+    ax_xi, ax_sample = axes
+
+    ax_xi.errorbar(
+        xi_labels,
+        xi_energy,
+        yerr=xi_error,
+        fmt="o",
+        linestyle="--",
+        solid_capstyle="projecting",
+        capsize=2,
+    )
+    ax_xi.set_xlabel(r"$\chi$")
+    ax_xi.set_ylabel(r"$E_\mathrm{ER}$ ($\hbar \omega_0$)")
+    ax_xi.minorticks_off()
+    _panel_label(ax_xi, "(a)")
+
+    ax_sample.errorbar(
+        sample_counts,
+        sample_energy,
+        yerr=sample_error,
+        fmt="o",
+        linestyle="--",
+        solid_capstyle="projecting",
+        capsize=2,
+    )
+    ax_sample.set_xscale("log")
+    ax_sample.set_xlim(6, 3.0e7)
+    ax_sample.set_xlabel(r"$N_s$")
+    ax_sample.set_ylabel("")
+    _panel_label(ax_sample, "(b)", (-10, -10))
+
+    fig.savefig(output, dpi=300, bbox_inches="tight")
+    plt.close(fig)
 
 
-def run_all_plots(results_dir: Path, figures_dir: Path) -> None:
-    results_dir = results_dir.resolve()
-    figures_dir = figures_dir.resolve()
-    figures_dir.mkdir(parents=True, exist_ok=True)
+def load_speedup_data(
+    sample_results: dict[str, Any],
+    no_batch_results: dict[str, Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Calculate sample counts, ERMC speedup, and full-training epoch counts."""
+    vmc_path = RESULTS_DIR / "HarmonicOscillator-Gaussian-1000000-1-1-VMC"
+    with vmc_path.open("rb") as file:
+        vmc = dill.load(file)
 
-    loaded: dict[tuple[str, str], dict[str, Any]] = {}
-    order = (
-        ("HarmonicOscillator", "Ansatz"),
-        ("Gezerlis", "Ansatz"),
-        ("Anharmonic", "Ansatz"),
-        ("HarmonicOscillator", "Sample"),
-        ("HarmonicOscillator", "Xi"),
-        ("HarmonicOscillator", "Layer"),
-        ("Gezerlis", "Layer"),
-        ("Anharmonic", "Layer"),
+    vmc_compute = np.asarray(vmc.time_compute_history, dtype=float)
+    vmc_sampling = np.asarray(vmc.time_sampling_history, dtype=float)
+    vmc_time_per_reference_run = float(np.mean(vmc_compute) + np.mean(vmc_sampling))
+
+    common_keys = sorted(
+        set(sample_results).intersection(no_batch_results), key=int
+    )
+    if not common_keys:
+        raise ValueError(
+            "No common sample sizes were found between ERMC and ERMCNoBatch results."
+        )
+
+    samples: list[int] = []
+    ermc_total_times: list[float] = []
+    epoch_counts: list[int] = []
+
+    for key in common_keys:
+        ermc = sample_results[key]
+        no_batch = no_batch_results[key]
+
+        batch_time = float(np.sum(ermc.ermc_result.history_batch.history["epoch_time"]))
+        full_time = float(np.sum(ermc.ermc_result.history_full.history["epoch_time"]))
+        sampling_time = float(ermc.sample.time_)
+
+        samples.append(int(key))
+        ermc_total_times.append(batch_time + full_time + sampling_time)
+        epoch_counts.append(
+            len(no_batch.ermc_result.history_full.history["epoch_time"])
+        )
+
+    sample_array = np.asarray(samples, dtype=float)
+    epoch_array = np.asarray(epoch_counts, dtype=float)
+    ermc_time_array = np.asarray(ermc_total_times, dtype=float)
+
+    # Scale the measured 10^6-sample VMC iteration time to each actual N_s value.
+    vmc_extrapolated = (
+        vmc_time_per_reference_run * (sample_array / 1_000_000.0) * epoch_array
+    )
+    speedup = vmc_extrapolated / ermc_time_array
+    return sample_array, speedup, epoch_array
+
+
+def plot_epoch_speedup_time_sample(
+    sample_results: dict[str, Any],
+    no_batch_results: dict[str, Any],
+    output: Path,
+) -> None:
+    """Combine Epoch-Speedup and the revised three-line Time-Sample plot."""
+    speed_samples, speedup, epoch_counts = load_speedup_data(
+        sample_results, no_batch_results
+    )
+    labels, batch, full, sampling, total = preprocess_time(
+        sample_results, key_kind="numeric"
+    )
+    time_samples = np.asarray([int(label) for label in labels])
+    training = batch + full
+
+    fig = plt.figure(figsize=(7.2, 4.4), constrained_layout=True)
+    grid = fig.add_gridspec(2, 2, width_ratios=(1.0, 1.35))
+    ax_speedup = fig.add_subplot(grid[0, 0])
+    ax_epochs = fig.add_subplot(grid[1, 0], sharex=ax_speedup)
+    ax_time = fig.add_subplot(grid[:, 1])
+
+    ax_speedup.plot(speed_samples, speedup, linestyle="--", marker="o")
+    ax_speedup.set_xscale("log")
+    ax_speedup.set_yscale("log")
+    ax_speedup.set_ylabel("Speedup")
+    ax_speedup.tick_params(labelbottom=False)
+    _panel_label(ax_speedup, "(a)", (-30, -10))
+
+    ax_epochs.plot(speed_samples, epoch_counts, linestyle="--", marker="o")
+    ax_epochs.set_xscale("log")
+    ax_epochs.set_xlabel(r"$N_s$")
+    ax_epochs.set_ylabel("Epoch count")
+    _panel_label(ax_epochs, "(b)", (-30, -10))
+
+    # One subplot with the requested three timing curves.
+    ax_time.plot(time_samples, sampling, linestyle="--", marker="o", label="Sampling")
+    ax_time.plot(time_samples, training, linestyle="--", marker="s", label="Training")
+    ax_time.plot(time_samples, total, linestyle="--", marker="^", label="Total")
+    ax_time.set_xscale("log")
+    ax_time.set_yscale("log")
+    ax_time.set_xlabel(r"$N_s$")
+    ax_time.set_ylabel("Time (s)")
+    ax_time.legend()
+    _panel_label(ax_time, "(c)", (-25, -10))
+
+    fig.savefig(output, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def _layer_count(labels: Iterable[str]) -> np.ndarray:
+    return np.asarray([int(label.split("-")[-1]) for label in labels])
+
+
+def plot_energy_layer_time(
+    harmonic_results: dict[str, Any],
+    anharmonic_results: dict[str, Any],
+    gezerlis_results: dict[str, Any],
+    output: Path,
+) -> None:
+    """Combine Energy-Layer and Layer-Time as a 3 x 2 figure."""
+    datasets = [
+        ("Harm. Osc.", harmonic_results),
+        ("Anharmonic", anharmonic_results),
+        ("Gezerlis", gezerlis_results),
+    ]
+
+    fig, axes = plt.subplots(
+        3,
+        2,
+        figsize=(7.0, 7.2),
+        sharex="col",
+        constrained_layout=True,
     )
 
-    for hamiltonian, experiment in order:
-        result_group = load_results(hamiltonian, experiment, results_dir)
-        loaded[(hamiltonian, experiment)] = result_group
-        plot_energy(result_group, hamiltonian, experiment, figures_dir)
-        plot_pdf(result_group, hamiltonian, experiment, "q", figures_dir)
-        plot_pdf(result_group, hamiltonian, experiment, "p", figures_dir)
-        if experiment in {"Sample", "Xi", "Layer"}:
-            plot_time(result_group, hamiltonian, experiment, figures_dir)
+    left_column_labels = ["(a)", "(b)", "(c)"]
+    right_column_labels = ["(d)", "(e)", "(f)"]
 
-    sample_results = loaded[("HarmonicOscillator", "Sample")]
-    plot_epoch_counts(sample_results, figures_dir)
+    for row, (title, results) in enumerate(datasets):
+        energy_labels, energy, energy_error = preprocess_energy(
+            results, key_kind="layer"
+        )
+        time_labels, batch, full, _, _ = preprocess_time(
+            results, key_kind="layer"
+        )
 
-    vmc = plot_change_of_variables(results_dir, figures_dir)
-    plot_epoch_speedup(vmc, results_dir, figures_dir)
-    plot_sample_time_summary(sample_results, figures_dir)
+        energy_layers = _layer_count(energy_labels)
+        time_layers = _layer_count(time_labels)
+        training_time = batch + full
 
-    layer_results = {
-        name: loaded[(name, "Layer")]
-        for name in ("HarmonicOscillator", "Anharmonic", "Gezerlis")
-    }
-    plot_layer_summaries(layer_results, figures_dir)
+        ax_energy = axes[row, 0]
+        ax_time = axes[row, 1]
 
-    ansatz_results = {
-        name: loaded[(name, "Ansatz")]
-        for name in ("HarmonicOscillator", "Anharmonic", "Gezerlis")
-    }
-    plot_ansatz_summary(ansatz_results, figures_dir)
-    plot_sample_energy_summary(sample_results, figures_dir)
-    plot_xi_energy_summary(loaded[("HarmonicOscillator", "Xi")], figures_dir)
+        ax_energy.errorbar(
+            energy_layers,
+            energy,
+            yerr=energy_error,
+            fmt="o",
+            linestyle="--",
+            solid_capstyle="projecting",
+            capsize=2,
+        )
+        ax_energy.set_ylabel(r"$E_\mathrm{ER}$ ($\hbar \omega_0$)")
+        ax_energy.set_title(title)
+        _panel_label(ax_energy, left_column_labels[row])
+
+        ax_time.plot(time_layers, training_time, linestyle="--", marker="o")
+        ax_time.set_ylabel("Time (s)")
+        ax_time.set_title(title)
+        _panel_label(ax_time, right_column_labels[row])
+
+    axes[-1, 0].set_xlabel("Layer count")
+    axes[-1, 1].set_xlabel("Layer count")
+    axes[0, 0].set_title(r"$E_\mathrm{ER}$ ($\hbar \omega_0$): Harm. Osc.")
+    axes[0, 1].set_title("Training time: Harm. Osc.")
+    axes[1, 0].set_title(r"$E_\mathrm{ER}$ ($\hbar \omega_0$): Anharmonic")
+    axes[1, 1].set_title("Training time: Anharmonic")
+    axes[2, 0].set_title(r"$E_\mathrm{ER}$ ($\hbar \omega_0$): Gezerlis")
+    axes[2, 1].set_title("Training time: Gezerlis")
+
+    fig.savefig(output, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+
+def plot_change_of_variables(output: Path) -> None:
+    """Recreate ChangeOfVariables.pdf with energy and per-alpha total time.
+
+    The timing panel is an end-to-end, per-point comparison:
+
+    * VMC samples separately for every alpha, so point ``i`` is
+      ``time_sampling_history[i] + time_compute_history[i]``.
+    * ERMC-VMC samples once before the alpha loop and reuses that sample.  For a
+      standalone per-alpha comparison, the same recorded sampling cost is added
+      to every alpha-specific computation time.  Consequently, summing the
+      plotted ERMC-VMC points would overcount the one-time sampling cost and
+      must not be interpreted as the wall time of the complete alpha sweep.
+    """
+    vmc_path = RESULTS_DIR / "HarmonicOscillator-Gaussian-1000000-1-1-VMC"
+    ermcvmc_path = (
+        RESULTS_DIR / "HarmonicOscillator-Gaussian-Binomial-1000000-1-1-ERMCVMC"
+    )
+
+    with vmc_path.open("rb") as file:
+        vmc = dill.load(file)
+    with ermcvmc_path.open("rb") as file:
+        ermcvmc = dill.load(file)
+
+    vmc_alpha = np.asarray(
+        [psi.psi_args["alpha"] for psi in vmc.psi_history], dtype=float
+    )
+    vmc_energy_history = np.asarray(vmc.energy_history, dtype=float)
+    vmc_energy_mean = np.mean(vmc_energy_history, axis=1)
+    vmc_energy_se = np.sqrt(
+        np.var(vmc_energy_history, axis=1) / vmc_energy_history.shape[1]
+    )
+    vmc_sampling_time = np.asarray(vmc.time_sampling_history, dtype=float)
+    vmc_compute_time = np.asarray(vmc.time_compute_history, dtype=float)
+
+    if not (
+        vmc_alpha.ndim == vmc_sampling_time.ndim == vmc_compute_time.ndim == 1
+        and len(vmc_alpha) == len(vmc_sampling_time) == len(vmc_compute_time)
+    ):
+        raise ValueError(
+            "VMC alpha, sampling-time, and computation-time histories must be "
+            "one-dimensional arrays of equal length."
+        )
+    if not (
+        np.all(np.isfinite(vmc_sampling_time))
+        and np.all(np.isfinite(vmc_compute_time))
+        and np.all(vmc_sampling_time >= 0.0)
+        and np.all(vmc_compute_time >= 0.0)
+    ):
+        raise ValueError("VMC timing histories contain invalid values.")
+
+    # Run-VMC.py -> VMC.Run_ParameterGrid -> VMC.RunIteration performs a new
+    # Monte Carlo sample and then a timed energy computation at every alpha.
+    vmc_total_time = np.add(vmc_sampling_time, vmc_compute_time)
+
+    ermc_energy_history = np.asarray(ermcvmc["energy"], dtype=float)
+    ermc_energy_mean = np.mean(ermc_energy_history, axis=1)
+    ermc_energy_se = np.sqrt(
+        np.var(ermc_energy_history, axis=1) / ermc_energy_history.shape[1]
+    )
+    ermc_gamma = np.asarray(ermcvmc["gamma"], dtype=float)
+    ermc_alpha = 0.5 * np.exp(2.0 * ermc_gamma)
+    ermc_compute_time = np.asarray(ermcvmc["time_compute_history"], dtype=float)
+
+    if not (
+        ermc_alpha.ndim == ermc_compute_time.ndim == 1
+        and len(ermc_alpha) == len(ermc_compute_time)
+    ):
+        raise ValueError(
+            "ERMC-VMC alpha and computation-time histories must be "
+            "one-dimensional arrays of equal length."
+        )
+    if not (
+        np.all(np.isfinite(ermc_compute_time))
+        and np.all(ermc_compute_time >= 0.0)
+    ):
+        raise ValueError("ERMC-VMC computation-time history contains invalid values.")
+
+    ermc_sample = ermcvmc.get("sample")
+    if ermc_sample is None or not hasattr(ermc_sample, "time_"):
+        raise ValueError(
+            "ERMCVMC results do not include sample timing information under ['sample'].time_."
+        )
+    ermc_sampling_duration = float(ermc_sample.time_)
+    if not np.isfinite(ermc_sampling_duration) or ermc_sampling_duration < 0.0:
+        raise ValueError("ERMC-VMC sampling time is invalid.")
+
+    # Run-ERMCVMC-Final.py performs this sampling once before its alpha loop.
+    # Broadcasting it here gives the standalone end-to-end cost for each alpha:
+    # one sampling run plus that alpha's timed model/Hamiltonian computation.
+    ermc_sampling_time = np.full(
+        ermc_compute_time.shape, ermc_sampling_duration, dtype=float
+    )
+    ermc_total_time = np.add(ermc_sampling_time, ermc_compute_time)
+
+    fig, axes = plt.subplots(1, 2, figsize=(8.0, 3.0), constrained_layout=True)
+    ax_energy, ax_time = axes
+
+    ax_energy.errorbar(
+        vmc_alpha,
+        vmc_energy_mean,
+        yerr=vmc_energy_se * 100.0,
+        fmt="D",
+        linestyle="--",
+        solid_capstyle="projecting",
+        capsize=2,
+        label=r"$E_\mathrm{V}$",
+    )
+    ax_energy.errorbar(
+        ermc_alpha,
+        ermc_energy_mean,
+        yerr=ermc_energy_se * 100.0,
+        fmt="o",
+        linestyle="--",
+        solid_capstyle="projecting",
+        capsize=2,
+        label=r"$E_\mathrm{ER}$",
+    )
+    ax_energy.set_xlabel(r"$\alpha$")
+    ax_energy.set_ylabel(r"Energy ($\hbar \omega_0$)")
+    ax_energy.legend()
+    _panel_label(ax_energy, "(a)", (-25, -10))
+
+    ax_time.plot(
+        vmc_alpha,
+        vmc_total_time,
+        linestyle="--",
+        marker="D",
+        label="VMC",
+    )
+    ax_time.plot(
+        ermc_alpha,
+        ermc_total_time,
+        linestyle="--",
+        marker="o",
+        label="ERMC",
+    )
+    ax_time.set_xlabel(r"$\alpha$")
+    ax_time.set_ylabel("Computation Time (s)")
+    # ax_time.set_title("Sampling + computation")
+    ax_time.legend()
+    _panel_label(ax_time, "(b)", (-20, -10))
+
+    fig.savefig(output, dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+def generate_all_figures() -> None:
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+
+    sample_results = load_results("HarmonicOscillator", "Sample")
+    xi_results = load_results("HarmonicOscillator", "Xi")
+    no_batch_results = load_results(
+        "HarmonicOscillator", "Sample", suffix="ERMCNoBatch"
+    )
+
+    harmonic_layer = load_results("HarmonicOscillator", "Layer")
+    anharmonic_layer = load_results("Anharmonic", "Layer")
+    gezerlis_layer = load_results("Gezerlis", "Layer")
+
+    plot_energy_xi_sample(
+        xi_results,
+        sample_results,
+        FIGURES_DIR / "Energy-Xi-Sample.pdf",
+    )
+    plot_epoch_speedup_time_sample(
+        sample_results,
+        no_batch_results,
+        FIGURES_DIR / "Epoch-Speedup-Time-Sample.pdf",
+    )
+    plot_energy_layer_time(
+        harmonic_layer,
+        anharmonic_layer,
+        gezerlis_layer,
+        FIGURES_DIR / "Energy-Layer-Time.pdf",
+    )
+    plot_change_of_variables(
+        FIGURES_DIR / "ChangeOfVariables.pdf",
+    )
+
+    print("Generated:")
+    print(f"  {FIGURES_DIR / 'Energy-Xi-Sample.pdf'}")
+    print(f"  {FIGURES_DIR / 'Epoch-Speedup-Time-Sample.pdf'}")
+    print(f"  {FIGURES_DIR / 'Energy-Layer-Time.pdf'}")
+    print(f"  {FIGURES_DIR / 'ChangeOfVariables.pdf'}")
 
 
 def parse_args() -> argparse.Namespace:
@@ -671,32 +697,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--results-dir",
         type=Path,
-        default=DEFAULT_RESULTS_DIR,
-        help="Directory containing dill result files (default: Results next to this script).",
+        default=RESULTS_DIR,
+        help="Directory containing the dill result files (default: Results).",
     )
     parser.add_argument(
         "--figures-dir",
         type=Path,
-        default=DEFAULT_FIGURES_DIR,
-        help="Output directory for PDF figures (default: Figures next to this script).",
+        default=FIGURES_DIR,
+        help="Output directory for PDFs (default: Figures).",
     )
     return parser.parse_args()
 
 
 def main() -> None:
+    global RESULTS_DIR, FIGURES_DIR
     args = parse_args()
-    if not args.results_dir.is_dir():
-        raise FileNotFoundError(f"Results directory not found: {args.results_dir.resolve()}")
-    run_all_plots(args.results_dir, args.figures_dir)
-    print("\nPlot generation completed.")
+    RESULTS_DIR = args.results_dir
+    FIGURES_DIR = args.figures_dir
+    generate_all_figures()
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nPlot generation cancelled.", file=sys.stderr)
-        raise SystemExit(130)
-    except Exception as exc:
-        print(f"\nPlot generation failed: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+    main()

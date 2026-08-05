@@ -237,9 +237,16 @@ for config_ in configs_:
         ermc_blocks += ["Standard"]
         # ermc_blocks += ["PowerSeries"]
         
-        ermc_block_repetitions += ["3"]
+        ermc_block_repetitions += ["5"]
 
+        n_samples += ["10"]
+        n_samples += ["100"]
+        n_samples += ["1000"]
+        n_samples += ["10000"]
+        n_samples += ["100000"]
         n_samples += ["1000000"]
+        n_samples += ["10000000"]
+        
         n_parts += ["1"]
         n_dims += ["1"]
 
